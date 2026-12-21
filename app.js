@@ -5,19 +5,31 @@
 'use strict';
 
 /* ================= constants ================= */
-const APP_VERSION = '0.1.0 (Stage 1)';
-const SCOPES = [
-  'https://www.googleapis.com/auth/userinfo.email',
-  'https://www.googleapis.com/auth/userinfo.profile',
-  'https://www.googleapis.com/auth/script.projects',
-  'https://www.googleapis.com/auth/script.processes',
-  'https://www.googleapis.com/auth/drive'
-];
-const SCOPE_SIG = SCOPES.join(' ');
-const K = {
-  client: 'ass.clientId', hint: 'ass.hint', user: 'ass.user', size: 'ass.textSize',
-  recent: 'ass.recent', pinned: 'ass.pinned', projects: 'ass.projects', sort: 'ass.sort', tok: 'ass.tok'
+const APP_VERSION = '0.1.1 (Stage 1)';
+const G = 'https://www.googleapis.com/auth/';
+const SC = {
+  email: G + 'userinfo.email',
+  profile: G + 'userinfo.profile',
+  projectsRead: G + 'script.projects.readonly',   // list/open projects (read only)
+  projectsWrite: G + 'script.projects',           // create projects (asked only when you create one)
+  processes: G + 'script.processes',              // recent executions on the dashboard
+  driveMeta: G + 'drive.metadata.readonly',       // list script files (names and dates only)
+  driveFull: G + 'drive'                          // rename / trash (asked only when you do that)
 };
+/* Requested at sign-in: read-only access plus your name and email. */
+const BASE_SCOPES = [SC.email, SC.profile, SC.projectsRead, SC.processes, SC.driveMeta];
+const BASE_SCOPE = BASE_SCOPES.join(' ');
+const ALL_SCOPES = Object.values(SC);
+/* A broader permission already covers the narrower one. */
+const IMPLIED_BY = { [SC.projectsRead]: [SC.projectsWrite], [SC.driveMeta]: [SC.driveFull] };
+const SCOPE_WHY = {
+  [SC.projectsWrite]: 'Creating a project needs permission to create and edit your Apps Script projects. Google will ask you to approve it.',
+  [SC.driveFull]: 'Renaming or trashing a script file needs permission to manage files in your Google Drive. Google will ask you to approve it.'
+};
+/* Only these three things are saved on this phone. Account and project data stay in memory. */
+const K = { client: 'ass.clientId', size: 'ass.textSize', sort: 'ass.sort' };
+/* Keys written by earlier versions; deleted at start-up. */
+const LEGACY_KEYS = ['ass.hint', 'ass.user', 'ass.recent', 'ass.pinned', 'ass.projects', 'ass.tok'];
 const DRIVE = 'https://www.googleapis.com/drive/v3';
 const SCRIPT = 'https://script.googleapis.com/v1';
 
@@ -71,14 +83,16 @@ const state = {
   projects: [],
   projectsStatus: 'idle',      // idle | loading | ready | error
   projectsError: '',
-  projectsFromCache: false,
   query: '',
   sort: ls.get(K.sort, 'modified-desc'),
   processes: null,
   processesError: '',
   processesLoading: false,
   needsSignIn: false,
-  missingScopes: []
+  missingScopes: [],
+  granted: new Set(),
+  recent: [],     // recently opened projects (memory only)
+  pinned: []      // projects added by ID (memory only)
 };
 const auth = { token: null, exp: 0, client: null, clientId: '', pending: null };
 let appRunning = false;
@@ -92,6 +106,7 @@ class ApiError extends Error {
   constructor(status, message, reason) { super(message); this.status = status; this.reason = reason || ''; }
 }
 class AuthError extends Error {}
+class Cancelled extends Error {}
 
 function friendly(e) {
   if (e instanceof AuthError) {
@@ -213,14 +228,6 @@ async function copyText(text) {
 /* ================= authentication ================= */
 const getClientId = () => ls.get(K.client, '') || '';
 
-function readStoredToken() {
-  try {
-    const o = JSON.parse(sessionStorage.getItem(K.tok) || 'null');
-    if (o && o.sig === SCOPE_SIG && o.e > Date.now() && o.t) return o;
-  } catch { /* ignore */ }
-  return null;
-}
-
 function gisReady() {
   return new Promise((resolve, reject) => {
     const t0 = Date.now();
@@ -232,14 +239,14 @@ function gisReady() {
   });
 }
 
-async function requestToken({ prompt = '', hint = '' } = {}) {
+async function requestToken({ prompt = '', hint = '', scope = '' } = {}) {
   await gisReady();
   const clientId = getClientId();
   if (!auth.client || auth.clientId !== clientId) {
     auth.clientId = clientId;
     auth.client = google.accounts.oauth2.initTokenClient({
       client_id: clientId,
-      scope: SCOPE_SIG,
+      scope: BASE_SCOPE,
       callback: (resp) => {
         const p = auth.pending; auth.pending = null; if (!p) return;
         if (resp.error) p.reject(new AuthError(resp.error_description || resp.error));
@@ -255,6 +262,7 @@ async function requestToken({ prompt = '', hint = '' } = {}) {
     auth.pending = { resolve, reject };
     const opts = { prompt };
     if (hint) opts.login_hint = hint;
+    if (scope) { opts.scope = scope; opts.include_granted_scopes = true; }
     auth.client.requestAccessToken(opts);
   });
 }
@@ -262,10 +270,11 @@ async function requestToken({ prompt = '', hint = '' } = {}) {
 function applyToken(resp) {
   auth.token = resp.access_token;
   auth.exp = Date.now() + Math.max(60, (Number(resp.expires_in) || 3600) - 90) * 1000;
-  try { sessionStorage.setItem(K.tok, JSON.stringify({ t: auth.token, e: auth.exp, sig: SCOPE_SIG })); } catch { /* ignore */ }
   try {
-    state.missingScopes = SCOPES.filter((s) => !google.accounts.oauth2.hasGrantedAnyScope(resp, s));
-  } catch { state.missingScopes = []; }
+    const has = (s) => google.accounts.oauth2.hasGrantedAnyScope(resp, s, ...(IMPLIED_BY[s] || []));
+    state.granted = new Set(ALL_SCOPES.filter(has));
+    state.missingScopes = BASE_SCOPES.filter((s) => !has(s));
+  } catch { state.granted = new Set(); state.missingScopes = []; }
 }
 
 async function ensureToken() {
@@ -273,7 +282,7 @@ async function ensureToken() {
   if (refreshing) return refreshing;
   refreshing = (async () => {
     try {
-      const hint = (state.user && state.user.email) || ls.get(K.hint, '');
+      const hint = (state.user && state.user.email) || '';
       const resp = await Promise.race([
         requestToken({ prompt: 'none', hint }),
         new Promise((_, rej) => setTimeout(() => rej(new AuthError('timeout')), 12000))
@@ -288,6 +297,18 @@ async function ensureToken() {
     } finally { refreshing = null; }
   })();
   return refreshing;
+}
+
+/* Ask for one extra permission, only at the moment a feature needs it. */
+async function ensureScope(scope) {
+  await ensureToken();
+  if (state.granted.has(scope)) return;
+  const ok = await askConfirm({ title: 'One more permission', message: SCOPE_WHY[scope], ok: 'Continue' });
+  if (!ok) throw new Cancelled();
+  const hint = (state.user && state.user.email) || '';
+  const resp = await requestToken({ prompt: '', hint, scope });
+  applyToken(resp);
+  if (!state.granted.has(scope)) throw new Error('That permission was not granted, so nothing was changed. You can try again any time.');
 }
 
 async function api(url, { method = 'GET', body, retry = true } = {}) {
@@ -318,32 +339,29 @@ async function api(url, { method = 'GET', body, retry = true } = {}) {
 async function loadUser() {
   const u = await api('https://www.googleapis.com/oauth2/v3/userinfo');
   state.user = { email: u.email, name: u.name || u.email, picture: u.picture || '' };
-  ls.set(K.user, state.user);
 }
 
 function wipeAccountData() {
-  [K.projects, K.recent, K.pinned].forEach((k) => ls.del(k));
-  state.projects = []; state.projectsStatus = 'idle'; state.processes = null; state.projectsFromCache = false;
+  state.projects = []; state.recent = []; state.pinned = [];
+  state.projectsStatus = 'idle'; state.processes = null; state.processesError = '';
 }
 
 function signOutLocal() {
   auth.token = null; auth.exp = 0;
-  try { sessionStorage.removeItem(K.tok); } catch { /* ignore */ }
-  ls.del(K.hint); ls.del(K.user);
   wipeAccountData();
   state.user = null; state.needsSignIn = false;
+  state.granted = new Set(); state.missingScopes = [];
   appRunning = false;
   updateBanner();
 }
 
 async function doSignIn({ other = false } = {}) {
-  const hint = other ? '' : ls.get(K.hint, '');
+  const hint = other ? '' : ((state.user && state.user.email) || '');
   const resp = await requestToken({ prompt: (other || !hint) ? 'select_account' : '', hint });
   applyToken(resp);
-  const prev = ls.get(K.user, null);
+  const prev = state.user;
   await loadUser();
   if (prev && prev.email !== state.user.email) wipeAccountData();
-  ls.set(K.hint, state.user.email);
   startApp();
 }
 
@@ -372,28 +390,28 @@ function showSetup() {
         placeholder="1234567890-abc….apps.googleusercontent.com" value="${esc(getClientId())}"></label>
     <p class="err" id="setupErr" hidden></p>
     <button class="btn primary block" data-act="save-client">Save and continue</button>
-    ${getClientId() ? '<button class="btn text block" data-act="cancel-setup" style="margin-top:8px">Cancel</button>' : ''}
+    ${getClientId() ? '<button class="btn text block mt8" data-act="cancel-setup">Cancel</button>' : ''}
   </div>`);
 }
 
 function showSignin(msg = '') {
   appRunning = false;
-  const hint = ls.get(K.hint, '');
+  const hint = (state.user && state.user.email) || '';
   setScreen(`<div class="screen-inner">
     <div class="brand-big">${ico('code')}</div>
     <h1>Apps Script Studio</h1>
     <p class="muted">Your Google Apps Script projects, built for your phone. Sign in with Google to see your real projects.</p>
     <p class="err" id="signinErr" ${msg ? '' : 'hidden'}>${esc(msg)}</p>
     <button class="btn primary block" id="signinBtn" data-act="signin">${hint ? 'Continue as ' + esc(hint) : 'Sign in with Google'}</button>
-    ${hint ? '<button class="btn text block" data-act="signin-other" style="margin-top:8px">Use another account</button>' : ''}
+    ${hint ? '<button class="btn text block mt8" data-act="signin-other">Use another account</button>' : ''}
     <ul class="perm">
-      <li>View, create and edit your Apps Script projects</li>
-      <li>View your script execution history</li>
-      <li>List, rename and trash script files in Google Drive</li>
-      <li>Your email address and name, to show which account is connected</li>
+      <li>View your Apps Script projects and execution history</li>
+      <li>View the names and dates of your script files in Google Drive (read only)</li>
+      <li>Your name and email, to show which account is connected</li>
     </ul>
+    <p class="small muted">Creating a project, or renaming or trashing one, asks for one extra permission the first time you use it.</p>
     <p class="small muted">Google never shares your password with this app. While the app is in Google's "Testing" mode you may see a "Google hasn't verified this app" page: tap Advanced, then Go to the app.</p>
-    <button class="btn text block" data-act="change-client" style="margin-top:12px">Change OAuth Client ID</button>
+    <button class="btn text block mt12" data-act="change-client">Change OAuth Client ID</button>
   </div>`);
 }
 
@@ -413,10 +431,6 @@ function updateProgress() {
 }
 
 /* ================= data: projects ================= */
-function cacheProjects() {
-  ls.set(K.projects, { email: state.user && state.user.email, items: state.projects, t: Date.now() });
-}
-
 function normalizeScriptProject(r, extra = {}) {
   return {
     id: r.scriptId, name: r.title || '(untitled)', created: r.createTime, modified: r.updateTime || r.createTime,
@@ -463,7 +477,7 @@ async function loadProjects() {
     const drive = await fetchDriveProjects();
     const ids = new Set(drive.map((p) => p.id));
     const extra = [];
-    const pinned = ls.get(K.pinned, []);
+    const pinned = state.pinned;
     await Promise.all(pinned.filter((p) => !ids.has(p.id)).map(async (p) => {
       try { extra.push(await getProject(p.id)); }
       catch (e) {
@@ -473,14 +487,9 @@ async function loadProjects() {
     }));
     const keep = state.projects.filter((p) => p.justCreated && Date.now() - p.justCreated < 600000 && !ids.has(p.id) && !extra.some((x) => x.id === p.id));
     state.projects = [...drive, ...extra, ...keep];
-    state.projectsStatus = 'ready'; state.projectsFromCache = false;
-    cacheProjects();
-  } catch (e) {
+    state.projectsStatus = 'ready';
+      } catch (e) {
     state.projectsStatus = 'error'; state.projectsError = friendly(e);
-    if (!state.projects.length) {
-      const c = ls.get(K.projects, null);
-      if (c && state.user && c.email === state.user.email && Array.isArray(c.items)) { state.projects = c.items; state.projectsFromCache = true; }
-    }
   }
   updateProgress(); refreshViews();
 }
@@ -500,9 +509,7 @@ async function loadProcesses() {
 function refreshAll() { loadProjects(); loadProcesses(); }
 
 function touchRecent(p) {
-  const r = ls.get(K.recent, []).filter((x) => x.id !== p.id);
-  r.unshift({ id: p.id, name: p.name, t: Date.now() });
-  ls.set(K.recent, r.slice(0, 8));
+  state.recent = [{ id: p.id, name: p.name, t: Date.now() }, ...state.recent.filter((x) => x.id !== p.id)].slice(0, 8);
 }
 
 function extractId(raw) {
@@ -527,6 +534,7 @@ function visibleProjects() {
 
 /* ================= project actions ================= */
 async function createProject() {
+  await ensureScope(SC.projectsWrite);
   const title = await askText({
     title: 'New project', label: 'Project name', value: 'Untitled project', ok: 'Create',
     validate: (v) => (v ? '' : 'Enter a name for the project.')
@@ -538,7 +546,7 @@ async function createProject() {
     owner: (state.user && state.user.name) || '', mine: true, shared: false, source: 'drive', pinned: false, justCreated: Date.now()
   };
   state.projects = [p, ...state.projects.filter((x) => x.id !== p.id)];
-  cacheProjects(); refreshViews();
+  refreshViews();
   toast('Project created', 'ok');
   openProjectSheet(p.id);
 }
@@ -553,9 +561,8 @@ async function addById() {
   const id = extractId(raw);
   if (state.projects.some((p) => p.id === id)) { toast('Already in your list'); openProjectSheet(id); return; }
   const p = await withBusy('Checking project…', () => getProject(id));
-  const pinned = ls.get(K.pinned, []).filter((x) => x.id !== id);
-  pinned.unshift(p); ls.set(K.pinned, pinned);
-  state.projects.unshift(p); cacheProjects(); refreshViews();
+  state.pinned = [p, ...state.pinned.filter((x) => x.id !== id)];
+  state.projects.unshift(p); refreshViews();
   toast('Project added', 'ok');
   openProjectSheet(id);
 }
@@ -590,6 +597,7 @@ function openProjectSheet(id) {
 
 async function renameProject(id) {
   const p = state.projects.find((x) => x.id === id); if (!p) return;
+  await ensureScope(SC.driveFull);
   const name = await askText({
     title: 'Rename project', label: 'Project name', value: p.name, ok: 'Rename',
     validate: (v) => (v ? '' : 'Enter a name for the project.')
@@ -597,14 +605,15 @@ async function renameProject(id) {
   if (!name || name === p.name) return;
   await withBusy('Renaming…', () => api(`${DRIVE}/files/${encodeURIComponent(id)}?supportsAllDrives=true`, { method: 'PATCH', body: { name } }));
   p.name = name; p.modified = new Date().toISOString();
-  const recent = ls.get(K.recent, []); recent.forEach((r) => { if (r.id === id) r.name = name; }); ls.set(K.recent, recent);
-  const pinned = ls.get(K.pinned, []); pinned.forEach((r) => { if (r.id === id) r.name = name; }); ls.set(K.pinned, pinned);
-  cacheProjects(); refreshViews(); openProjectSheet(id);
+  state.recent.forEach((r) => { if (r.id === id) r.name = name; });
+  state.pinned.forEach((r) => { if (r.id === id) r.name = name; });
+  refreshViews(); openProjectSheet(id);
   toast('Renamed', 'ok');
 }
 
 async function trashProject(id) {
   const p = state.projects.find((x) => x.id === id); if (!p) return;
+  await ensureScope(SC.driveFull);
   const ok = await askConfirm({
     title: 'Move to Drive trash?', danger: true, ok: 'Move to trash',
     message: `"${p.name}" will be moved to your Google Drive trash. You can restore it from drive.google.com/drive/trash.`
@@ -612,16 +621,16 @@ async function trashProject(id) {
   if (!ok) return;
   await withBusy('Moving to trash…', () => api(`${DRIVE}/files/${encodeURIComponent(id)}?supportsAllDrives=true`, { method: 'PATCH', body: { trashed: true } }));
   state.projects = state.projects.filter((x) => x.id !== id);
-  ls.set(K.recent, ls.get(K.recent, []).filter((r) => r.id !== id));
-  cacheProjects(); refreshViews(); closeSheet();
+  state.recent = state.recent.filter((r) => r.id !== id);
+  refreshViews(); closeSheet();
   toast('Moved to Drive trash', 'ok');
 }
 
 function unpinProject(id) {
-  ls.set(K.pinned, ls.get(K.pinned, []).filter((x) => x.id !== id));
-  ls.set(K.recent, ls.get(K.recent, []).filter((r) => r.id !== id));
+  state.pinned = state.pinned.filter((x) => x.id !== id);
+  state.recent = state.recent.filter((r) => r.id !== id);
   state.projects = state.projects.filter((x) => x.id !== id);
-  cacheProjects(); refreshViews(); closeSheet();
+  refreshViews(); closeSheet();
   toast('Removed from this list', 'ok');
 }
 
@@ -693,7 +702,7 @@ function updateHome() {
   $('#h-stats').innerHTML = `<div class="stat"><b>${have ? total : '…'}</b><span>Projects</span></div>
     <div class="stat"><b>${have ? week : '…'}</b><span>Edited in the last 7 days</span></div>`;
 
-  const recent = ls.get(K.recent, []).map((r) => state.projects.find((p) => p.id === r.id)).filter(Boolean).slice(0, 5);
+  const recent = state.recent.map((r) => state.projects.find((p) => p.id === r.id)).filter(Boolean).slice(0, 5);
   $('#h-recent').innerHTML = recent.length ? recent.map(projectItem).join('')
     : (loading && !total ? skeleton(1) : '<div class="notice">Projects you open will appear here.</div>');
 
@@ -735,7 +744,6 @@ function updateProjectList() {
     html += `<div class="notice err"><b>Could not load projects</b><p>${esc(state.projectsError)}</p>
       <button class="btn tonal sm" data-act="refresh-projects">Retry</button></div>`;
   }
-  if (state.projectsFromCache && st !== 'loading' && total) html += '<div class="notice">Showing the last saved list from this phone.</div>';
   const items = visibleProjects();
   if (!total && (st === 'idle' || st === 'loading')) html += skeleton(5);
   else if (!total && st === 'ready') {
@@ -781,9 +789,15 @@ function renderSettings() {
       ${deferredInstall ? `<button class="btn primary" data-act="install">Install app</button>` : ''}
       <button class="btn tonal" data-act="change-client">Change OAuth Client ID</button>
     </div>
-    <h2 class="sec">Saved on this phone</h2>
-    <p class="muted small" style="margin:0 4px 10px">The last project list, recently opened projects, and projects you added by ID.</p>
-    <button class="btn tonal" data-act="clear-cache">Clear saved data</button>
+    <h2 class="sec">Permissions</h2>
+    <div class="card"><dl class="kv">
+      <div><dt>View projects, runs, Drive file names</dt><dd>${state.missingScopes.length ? 'Incomplete' : 'Granted'}</dd></div>
+      <div><dt>Create projects</dt><dd>${state.granted.has(SC.projectsWrite) ? 'Granted' : 'Asked when needed'}</dd></div>
+      <div><dt>Rename or trash in Drive</dt><dd>${state.granted.has(SC.driveFull) ? 'Granted' : 'Asked when needed'}</dd></div>
+    </dl></div>
+    <h2 class="sec">Privacy</h2>
+    <p class="muted small note-pad">Your name, email, picture, project list and access token are kept in memory only and vanish when you close the app. Only your Client ID, text size and sort order are saved on this phone.</p>
+    <button class="btn tonal" data-act="clear-cache">Clear session data</button>
     <h2 class="sec">Google links</h2>
     <div class="card linklist">
       <a href="https://script.google.com/home/usersettings" target="_blank" rel="noopener"><span>Apps Script API setting</span>${ico('open')}</a>
@@ -835,10 +849,6 @@ window.addEventListener('hashchange', () => {
 function startApp() {
   appRunning = true;
   setScreen(null);
-  const c = ls.get(K.projects, null);
-  if (c && state.user && c.email === state.user.email && Array.isArray(c.items)) {
-    state.projects = c.items; state.projectsFromCache = true; state.projectsStatus = 'ready';
-  }
   const v = location.hash.replace('#/', '');
   state.view = VIEWS[v] ? v : 'home';
   render();
@@ -874,7 +884,7 @@ const ACTIONS = {
     ls.set(K.client, v);
     showSignin();
   },
-  'cancel-setup': () => { if (state.user && readStoredToken()) startApp(); else showSignin(); },
+  'cancel-setup': () => { if (state.user && auth.token && Date.now() < auth.exp) startApp(); else showSignin(); },
   'change-client': () => showSetup(),
 
   signin: async (el) => {
@@ -890,14 +900,14 @@ const ACTIONS = {
   },
   reauth: async () => {
     try {
-      const resp = await requestToken({ prompt: '', hint: (state.user && state.user.email) || ls.get(K.hint, '') });
+      const resp = await requestToken({ prompt: '', hint: (state.user && state.user.email) || '' });
       applyToken(resp); state.needsSignIn = false; updateBanner(); refreshAll();
     } catch (e) { toast(friendly(e), 'err'); }
   },
   signout: async () => {
     const ok = await askConfirm({
       title: 'Sign out?', ok: 'Sign out',
-      message: 'This clears the saved project list and the projects you added by ID from this phone. Your Google projects are not affected.'
+      message: 'This clears the project list and the projects you added by ID from memory. Your Google projects are not affected.'
     });
     if (!ok) return;
     signOutLocal(); showSignin(); toast('Signed out');
@@ -905,7 +915,7 @@ const ACTIONS = {
   switch: async () => {
     const ok = await askConfirm({
       title: 'Switch account?', ok: 'Switch',
-      message: 'Saved data for the current account is cleared from this phone, then you choose another Google account.'
+      message: 'Data for the current account is cleared from memory, then you choose another Google account.'
     });
     if (!ok) return;
     signOutLocal();
@@ -927,11 +937,11 @@ const ACTIONS = {
   'set-size': (el) => { ls.set(K.size, el.dataset.size); applyTextSize(); renderSettings(); },
   'clear-cache': async () => {
     const ok = await askConfirm({
-      title: 'Clear saved data?', ok: 'Clear',
-      message: 'Removes the saved project list, recently opened projects and projects added by ID from this phone.'
+      title: 'Clear session data?', ok: 'Clear',
+      message: 'Forgets recently opened projects and projects you added by ID for this session, then reloads your list from Google. Your Google projects are not affected.'
     });
     if (!ok) return;
-    wipeAccountData(); refreshViews(); loadProjects(); toast('Saved data cleared', 'ok');
+    wipeAccountData(); refreshViews(); refreshAll(); toast('Session data cleared', 'ok');
   },
   install: async () => {
     if (!deferredInstall) return;
@@ -948,7 +958,7 @@ document.addEventListener('click', async (e) => {
   const fn = ACTIONS[el.dataset.act];
   if (!fn) return;
   try { await fn(el, e); }
-  catch (err) { console.error(err); toast(friendly(err), 'err'); }
+  catch (err) { if (err instanceof Cancelled) return; console.error(err); toast(friendly(err), 'err'); }
 });
 
 document.addEventListener('input', (e) => {
@@ -988,11 +998,9 @@ window.addEventListener('beforeinstallprompt', (e) => {
 /* ================= boot ================= */
 function boot() {
   applyTextSize();
+  LEGACY_KEYS.forEach((k) => { ls.del(k); try { sessionStorage.removeItem(k); } catch { /* ignore */ } });
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   if (!getClientId()) { showSetup(); return; }
-  const stored = readStoredToken();
-  state.user = ls.get(K.user, null);
-  if (stored && state.user) { auth.token = stored.t; auth.exp = stored.e; startApp(); return; }
   showSignin();
 }
 boot();
